@@ -281,6 +281,78 @@ async function analyzeEdges(dataUrl: string): Promise<{ color: string; plain: bo
   }
 }
 
+// Crop away the plain backdrop so the product itself fills the card. Works on a blurred
+// thumbnail with a tight tolerance so pale garment parts and shadows count as product.
+// Falls back to the original photo whenever the result looks implausible.
+async function trimBackdrop(dataUrl: string, backdrop: string): Promise<string> {
+  try {
+    const buf = Buffer.from(dataUrl.slice(dataUrl.indexOf(",") + 1), "base64");
+    const meta = await sharp(buf).rotate().metadata();
+    const fullW = meta.autoOrient?.width ?? meta.width ?? 0;
+    const fullH = meta.autoOrient?.height ?? meta.height ?? 0;
+    if (!fullW || !fullH) return dataUrl;
+
+    const { data, info } = await sharp(buf)
+      .rotate()
+      .removeAlpha()
+      .resize(240, 240, { fit: "inside" })
+      .blur(1.2)
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const bg = parseColor(backdrop)!;
+    const { width: w, height: h, channels } = info;
+    const rowHits = new Array(h).fill(0);
+    const colHits = new Array(w).fill(0);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * channels;
+        const d = Math.max(Math.abs(data[i] - bg[0]), Math.abs(data[i + 1] - bg[1]), Math.abs(data[i + 2] - bg[2]));
+        if (d > 7) { rowHits[y]++; colHits[x]++; }
+      }
+    }
+    // A row/column counts as product only with a few hits, so stray specks don't widen the box
+    const minHits = 3;
+    const top = rowHits.findIndex((n) => n >= minHits);
+    const bottom = h - 1 - [...rowHits].reverse().findIndex((n) => n >= minHits);
+    const left = colHits.findIndex((n) => n >= minHits);
+    const right = w - 1 - [...colHits].reverse().findIndex((n) => n >= minHits);
+    if (top < 0 || left < 0) return dataUrl;
+
+    const boxArea = ((right - left + 1) * (bottom - top + 1)) / (w * h);
+    if (boxArea > 0.85 || boxArea < 0.03) return dataUrl;
+
+    // Margin of backdrop around the product: never clips edges/shadows, and gives room to feather
+    const pad = 0.05;
+    const sx = fullW / w, sy = fullH / h;
+    const x0 = Math.max(0, Math.floor((left - w * pad) * sx));
+    const y0 = Math.max(0, Math.floor((top - h * pad) * sy));
+    const x1 = Math.min(fullW, Math.ceil((right + 1 + w * pad) * sx));
+    const y1 = Math.min(fullH, Math.ceil((bottom + 1 + h * pad) * sy));
+    const cw = x1 - x0, ch = y1 - y0;
+
+    // Fade the crop's edges to transparent so the card colour shows through and no rectangle
+    // is visible when the backdrop has a slight gradient. Fade stays within the padding.
+    // Blurred rect inset by f with sigma f/2: opacity ramps 0→1 over the outer ~2f px, i.e. 80% of the pad
+    const f = Math.max(2, Math.round(Math.min(w * pad * sx, h * pad * sy) * 0.4));
+    const mask = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}">` +
+        `<defs><filter id="b" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="${f / 2}"/></filter></defs>` +
+        `<rect x="${f}" y="${f}" width="${Math.max(1, cw - f * 2)}" height="${Math.max(1, ch - f * 2)}" fill="#fff" filter="url(#b)"/>` +
+      `</svg>`
+    );
+    const cropped = await sharp(buf)
+      .rotate()
+      .extract({ left: x0, top: y0, width: cw, height: ch })
+      .ensureAlpha()
+      .composite([{ input: mask, blend: "dest-in" }])
+      .png()
+      .toBuffer();
+    return `data:image/png;base64,${cropped.toString("base64")}`;
+  } catch {
+    return dataUrl;
+  }
+}
+
 function detectMime(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
   if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
@@ -545,6 +617,9 @@ async function renderProductSlide(
   const showWhole = edges?.plain ?? false;
   const cardBg = showWhole ? edges!.color : slideBg;
   const cardW = 1080 - PS_MARGIN * 2;
+  const imgSrc = showWhole ? await trimBackdrop(photoB64, edges!.color) : photoB64;
+  // Breathing room between the trimmed product and the card edge
+  const inset = showWhole ? 24 : 0;
 
   const svg = await satori(
     ({
@@ -578,14 +653,14 @@ async function renderProductSlide(
               children: {
                 type: "img",
                 props: {
-                  src: photoB64,
+                  src: imgSrc,
                   // Absolute positioning: Satori ignores objectFit on a flex-sized img
                   style: {
                     position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: cardW,
-                    height: PS_CARD_H,
+                    top: inset,
+                    left: inset,
+                    width: cardW - inset * 2,
+                    height: PS_CARD_H - inset * 2,
                     objectFit: showWhole ? "contain" : "cover",
                   },
                 },
