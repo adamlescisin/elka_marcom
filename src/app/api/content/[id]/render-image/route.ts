@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession } from "@/lib/session";
 import { prisma } from "@/lib/db";
-import { renderContentImage, defaultBrandColors } from "@/services/image-renderer";
+import { renderContentImage, defaultBrandColors, cleanStyle } from "@/services/image-renderer";
 import type { ProductBadge } from "@/services/image-renderer";
 import { fetchWooProduct } from "@/services/woocommerce";
 import { scrapeProductImage } from "@/services/scrape-product-image";
@@ -33,8 +33,8 @@ export async function POST(
   }
 
   const brandColors = defaultBrandColors(dna);
-  // Merge: brand-level style defaults, then per-post overrides on top
-  const style: BrandStyle = { ...dna.style, ...contentStyleOverrides };
+  // Merge: brand-level style defaults, then per-post overrides on top (empty/invalid values never override)
+  const style: BrandStyle = { ...cleanStyle(dna.style), ...cleanStyle(contentStyleOverrides) };
   const photoPath = uploadedAssets[0]?.path;
   const photoPaths = uploadedAssets.map((a) => a.path);
 
@@ -85,6 +85,7 @@ export async function POST(
 
   // Temporary: surface product-fetch diagnostics in response
   const _diag = {
+    style: { brandRaw: dna.style ?? null, postRaw: contentStyleOverrides, resolved: style },
     uploadedAssetsCount: uploadedAssets.length,
     uploadedAssetsDiag,
     hasUploadedPhoto: !!photoPath,

@@ -164,13 +164,32 @@ type RGB = [number, number, number];
 
 function parseColor(c?: string): RGB | null {
   if (!c) return null;
-  const hex = c.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  const hex = c.trim().match(/^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
   if (hex) {
-    const h = hex[1].length === 3 ? hex[1].split("").map((x) => x + x).join("") : hex[1];
+    const h = hex[1].length === 3 ? hex[1].split("").map((x) => x + x).join("") : hex[1].slice(0, 6);
     return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
   }
-  const rgb = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  const rgb = c.trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
   return rgb ? [+rgb[1], +rgb[2], +rgb[3]] : null;
+}
+
+function toHex(rgb: RGB): string {
+  return "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+// Drop empty/invalid values so they fall back to brand/default instead of rendering as black
+export function cleanStyle(style?: BrandStyle | null): BrandStyle {
+  const out: BrandStyle = {};
+  if (!style) return out;
+  for (const key of ["backgroundColor", "headingColor", "textColor"] as const) {
+    const rgb = parseColor(style[key]);
+    if (rgb) out[key] = toHex(rgb);
+  }
+  for (const key of ["headingFont", "textFont"] as const) {
+    const v = style[key]?.trim();
+    if (v) out[key] = v;
+  }
+  return out;
 }
 
 function luminance([r, g, b]: RGB): number {
@@ -199,14 +218,36 @@ function ensureContrast(color: string, bg: RGB, min = 4.5): string {
   return luminance(bg) > 0.4 ? "#000000" : "#ffffff";
 }
 
-// Text over a photo sits on a black scrim of this opacity. Contrast is checked against the
-// worst case: a pure-white photo pixel under the scrim.
-const SCRIM_ALPHA = 0.68;
-const SCRIM_WORST_BG: RGB = [
-  Math.round(255 * (1 - SCRIM_ALPHA)),
-  Math.round(255 * (1 - SCRIM_ALPHA)),
-  Math.round(255 * (1 - SCRIM_ALPHA)),
-];
+// Text over a photo sits on a semi-opaque box. Contrast is checked against the worst case
+// photo pixel showing through (white under the dark box, black under the light box).
+interface Scrim {
+  css: string;
+  worstBg: RGB;
+  dark: boolean;
+}
+const DARK_SCRIM: Scrim = { css: "rgba(0,0,0,0.7)", worstBg: [77, 77, 77], dark: true };
+const LIGHT_SCRIM: Scrim = { css: "rgba(255,255,255,0.9)", worstBg: [230, 230, 230], dark: false };
+
+// Large headings need 3:1, body text 4.5:1 (WCAG AA)
+const HEADING_MIN = 3;
+const BODY_MIN = 4.5;
+
+// Pick the box that lets the brand's exact colours read best; only then nudge colours if still needed
+function resolveTextOnScrim(style: BrandStyle): { scrim: Scrim; headingColor: string; textColor: string } {
+  const score = (s: Scrim) => {
+    const h = parseColor(style.headingColor ?? (s.dark ? "#ffffff" : "#111111"))!;
+    const b = parseColor(style.textColor ?? (s.dark ? "#f2f2f2" : "#222222"))!;
+    return Math.min(contrastRatio(h, s.worstBg) / HEADING_MIN, contrastRatio(b, s.worstBg) / BODY_MIN);
+  };
+  const scrim = !style.headingColor && !style.textColor
+    ? DARK_SCRIM
+    : score(LIGHT_SCRIM) > score(DARK_SCRIM) ? LIGHT_SCRIM : DARK_SCRIM;
+  return {
+    scrim,
+    headingColor: ensureContrast(style.headingColor ?? (scrim.dark ? "#ffffff" : "#111111"), scrim.worstBg, HEADING_MIN),
+    textColor: ensureContrast(style.textColor ?? (scrim.dark ? "#f2f2f2" : "#222222"), scrim.worstBg, BODY_MIN),
+  };
+}
 
 function detectMime(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
@@ -253,16 +294,15 @@ function wrapText(text: string, maxLen: number): string {
 
 // ── Single-post template (1080×1080) ──────────────────────────────────────────
 async function renderSinglePost(input: RenderInput): Promise<Buffer> {
-  const { copy, brandColors, photoPath, photoUrl, productBadge, style } = input;
+  const { copy, brandColors, photoPath, photoUrl, productBadge } = input;
+  const style = cleanStyle(input.style);
   const photoB64 = await loadPhotoBase64(photoPath, photoUrl);
   const caption = wrapText(copy.caption ?? "", 200);
   const cta = stripEmoji(copy.cta ?? "");
   const fonts = await buildFontSet(style);
 
-  const bgColor = style?.backgroundColor ?? brandColors.primary;
-  // Text always sits on the dark scrim, so force readable colours against it
-  const headingColor = ensureContrast(style?.headingColor ?? "#ffffff", SCRIM_WORST_BG);
-  const textColor = ensureContrast(style?.textColor ?? "#f2f2f2", SCRIM_WORST_BG);
+  const bgColor = style.backgroundColor ?? brandColors.primary;
+  const { scrim, headingColor, textColor } = resolveTextOnScrim(style);
 
   const svg = await satori(
     ({
@@ -311,21 +351,23 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
                   },
                 },
               },
-          // Strong bottom gradient for legibility
-          {
-            type: "div",
-            props: {
-              style: {
-                display: "flex",
-                position: "absolute",
-                bottom: 0,
-                left: 0,
-                right: 0,
-                height: 580,
-                backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.92))",
-              },
-            },
-          },
+          // Bottom darkening only pairs with the dark box; a light box sits directly on the photo
+          scrim.dark
+            ? {
+                type: "div",
+                props: {
+                  style: {
+                    display: "flex",
+                    position: "absolute",
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    height: 580,
+                    backgroundImage: "linear-gradient(rgba(0,0,0,0), rgba(0,0,0,0.85))",
+                  },
+                },
+              }
+            : null,
           // Text block with dark scrim behind it when photo present
           {
             type: "div",
@@ -338,7 +380,7 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
                 display: "flex",
                 flexDirection: "column",
                 gap: 18,
-                backgroundColor: `rgba(0,0,0,${SCRIM_ALPHA})`,
+                backgroundColor: scrim.css,
                 borderRadius: 20,
                 paddingLeft: 40,
                 paddingRight: 40,
@@ -453,19 +495,27 @@ async function renderCarouselSlide(
   brandName: string,
   brandColors: { primary: string; accent: string },
   photoB64: string | null,
-  style?: BrandStyle
+  rawStyle?: BrandStyle
 ): Promise<Buffer> {
   const isFirst = slideIndex === 0;
+  const style = cleanStyle(rawStyle);
   const fonts = await buildFontSet(style);
 
-  const bgColor = style?.backgroundColor ?? brandColors.primary;
-  // Cover slide: text over photo/brand colour → dark scrim. Content slides: text on plain slide background.
+  const bgColor = style.backgroundColor ?? brandColors.primary;
+  // Cover slide: text over photo/brand colour → scrim box. Content slides: text on plain slide background.
   const textOnScrim = isFirst;
-  const slideBg = isFirst ? bgColor : (style?.backgroundColor ?? "#ffffff");
-  const textBg: RGB = textOnScrim ? SCRIM_WORST_BG : (parseColor(slideBg) ?? [255, 255, 255]);
-  const darkBg = luminance(textBg) < 0.4;
-  const headingColor = ensureContrast(style?.headingColor ?? (darkBg ? "#ffffff" : "#111111"), textBg);
-  const textColor = ensureContrast(style?.textColor ?? (darkBg ? "#f2f2f2" : "#333333"), textBg);
+  const slideBg = isFirst ? bgColor : (style.backgroundColor ?? "#ffffff");
+  let scrim: Scrim = DARK_SCRIM;
+  let headingColor: string;
+  let textColor: string;
+  if (textOnScrim) {
+    ({ scrim, headingColor, textColor } = resolveTextOnScrim(style));
+  } else {
+    const textBg: RGB = parseColor(slideBg) ?? [255, 255, 255];
+    const darkBg = luminance(textBg) < 0.4;
+    headingColor = ensureContrast(style.headingColor ?? (darkBg ? "#ffffff" : "#111111"), textBg, HEADING_MIN);
+    textColor = ensureContrast(style.textColor ?? (darkBg ? "#f2f2f2" : "#333333"), textBg, BODY_MIN);
+  }
 
   const contentSlideWithPhoto = !isFirst && photoB64;
 
@@ -497,27 +547,29 @@ async function renderCarouselSlide(
                     width: 1080,
                     height: isFirst ? 1080 : 520,
                     objectFit: "cover",
-                    opacity: isFirst ? 0.6 : 1,
+                    opacity: isFirst && scrim.dark ? 0.6 : 1,
                   },
                 },
               }
             : null,
-          // Cover slide: strong bottom gradient
+          // Cover slide: bottom darkening only pairs with the dark box
           isFirst
-            ? {
-                type: "div",
-                props: {
-                  style: {
-                    display: "flex",
-                    position: "absolute",
-                    bottom: 0,
-                    left: 0,
-                    right: 0,
-                    height: 560,
-                    backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.90))",
+            ? scrim.dark
+              ? {
+                  type: "div",
+                  props: {
+                    style: {
+                      display: "flex",
+                      position: "absolute",
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      height: 560,
+                      backgroundImage: "linear-gradient(rgba(0,0,0,0), rgba(0,0,0,0.85))",
+                    },
                   },
-                },
-              }
+                }
+              : null
             // Content slide with photo: white fade at photo/text boundary
             : contentSlideWithPhoto
             ? {
@@ -569,7 +621,7 @@ async function renderCarouselSlide(
                 justifyContent: isFirst ? "flex-end" : "center",
                 gap: 20,
                 ...(textOnScrim ? {
-                  backgroundColor: `rgba(0,0,0,${SCRIM_ALPHA})`,
+                  backgroundColor: scrim.css,
                   borderRadius: 20,
                   paddingLeft: 44,
                   paddingRight: 44,
