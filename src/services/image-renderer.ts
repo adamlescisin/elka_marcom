@@ -1,6 +1,7 @@
 import satori from "satori";
 import type { ReactNode } from "react";
 import { Resvg } from "@resvg/resvg-js";
+import sharp from "sharp";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { v4 as uuid } from "uuid";
@@ -249,6 +250,37 @@ function resolveTextOnScrim(style: BrandStyle): { scrim: Scrim; headingColor: st
   };
 }
 
+// Average colour of the photo's outer edge, and whether that edge is a plain backdrop
+// (studio product shot) or busy (lifestyle photo).
+async function analyzeEdges(dataUrl: string): Promise<{ color: string; plain: boolean } | null> {
+  try {
+    const buf = Buffer.from(dataUrl.slice(dataUrl.indexOf(",") + 1), "base64");
+    const N = 16;
+    const { data, info } = await sharp(buf)
+      .removeAlpha()
+      .resize(N, N, { fit: "fill" })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const px: RGB[] = [];
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        if (x > 0 && x < N - 1 && y > 0 && y < N - 1) continue;
+        const i = (y * N + x) * info.channels;
+        px.push([data[i], data[i + 1], data[i + 2]]);
+      }
+    }
+    // Median, so a product touching the edge doesn't tint the backdrop colour
+    const median = [0, 1, 2].map((c) => {
+      const s = px.map((p) => p[c]).sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)];
+    }) as RGB;
+    const close = px.filter((p) => Math.max(...p.map((v, c) => Math.abs(v - median[c]))) <= 14).length;
+    return { color: toHex(median), plain: close / px.length >= 0.75 };
+  } catch {
+    return null;
+  }
+}
+
 function detectMime(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
   if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
@@ -487,6 +519,166 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
   return Buffer.from(new Resvg(svg).render().asPng());
 }
 
+// ── Carousel product slide (slides 2+ with a photo) ───────────────────────────
+// Photo in a large inset card (whole product visible), compact text block underneath.
+const PS_MARGIN = 56;
+const PS_CARD_H = 670;
+const PS_TEXT_TOP = PS_MARGIN + PS_CARD_H + 40;
+
+async function renderProductSlide(
+  slide: CarouselSlide,
+  slideIndex: number,
+  totalSlides: number,
+  photoB64: string,
+  style: BrandStyle,
+  fonts: FontSet
+): Promise<Buffer> {
+  const slideBg = style.backgroundColor ?? "#ffffff";
+  const textBg: RGB = parseColor(slideBg) ?? [255, 255, 255];
+  const darkBg = luminance(textBg) < 0.4;
+  const headingColor = ensureContrast(style.headingColor ?? (darkBg ? "#ffffff" : "#111111"), textBg, HEADING_MIN);
+  const textColor = ensureContrast(style.textColor ?? (darkBg ? "#f2f2f2" : "#333333"), textBg, BODY_MIN);
+
+  const edges = await analyzeEdges(photoB64);
+  // Plain studio backdrop → show the whole product on a card matching the backdrop.
+  // Busy lifestyle photo → fill the card (no mismatched bars).
+  const showWhole = edges?.plain ?? false;
+  const cardBg = showWhole ? edges!.color : slideBg;
+  const cardW = 1080 - PS_MARGIN * 2;
+
+  const svg = await satori(
+    ({
+      type: "div",
+      props: {
+        style: {
+          width: 1080,
+          height: 1080,
+          backgroundColor: slideBg,
+          display: "flex",
+          position: "relative",
+          fontFamily: fonts.bodyFamily,
+          overflow: "hidden",
+        },
+        children: [
+          // Photo card
+          {
+            type: "div",
+            props: {
+              style: {
+                position: "absolute",
+                top: PS_MARGIN,
+                left: PS_MARGIN,
+                width: cardW,
+                height: PS_CARD_H,
+                display: "flex",
+                backgroundColor: cardBg,
+                borderRadius: 28,
+                overflow: "hidden",
+              },
+              children: {
+                type: "img",
+                props: {
+                  src: photoB64,
+                  // Absolute positioning: Satori ignores objectFit on a flex-sized img
+                  style: {
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: cardW,
+                    height: PS_CARD_H,
+                    objectFit: showWhole ? "contain" : "cover",
+                  },
+                },
+              },
+            },
+          },
+          // Slide counter, inside the card's top-right corner
+          {
+            type: "div",
+            props: {
+              style: {
+                position: "absolute",
+                top: PS_MARGIN + 24,
+                right: PS_MARGIN + 24,
+                display: "flex",
+                backgroundColor: "rgba(0,0,0,0.45)",
+                borderRadius: 24,
+                paddingLeft: 16,
+                paddingRight: 16,
+                paddingTop: 8,
+                paddingBottom: 8,
+              },
+              children: {
+                type: "span",
+                props: {
+                  style: { fontSize: 22, color: "#ffffff" },
+                  children: `${slideIndex + 1} / ${totalSlides}`,
+                },
+              },
+            },
+          },
+          // Text block directly under the card
+          {
+            type: "div",
+            props: {
+              style: {
+                position: "absolute",
+                top: PS_TEXT_TOP,
+                left: PS_MARGIN + 8,
+                right: PS_MARGIN + 8,
+                bottom: PS_MARGIN - 8,
+                display: "flex",
+                flexDirection: "column",
+                gap: 14,
+              },
+              children: [
+                {
+                  type: "div",
+                  props: {
+                    style: { width: 56, height: 5, borderRadius: 3, backgroundColor: headingColor },
+                  },
+                },
+                {
+                  type: "p",
+                  props: {
+                    style: {
+                      fontSize: 42,
+                      fontWeight: 700,
+                      fontFamily: fonts.headingFamily,
+                      color: headingColor,
+                      lineHeight: 1.15,
+                      margin: 0,
+                    },
+                    children: wrapText(slide.headline ?? "", 70),
+                  },
+                },
+                slide.body
+                  ? {
+                      type: "p",
+                      props: {
+                        style: {
+                          fontSize: 26,
+                          fontFamily: fonts.bodyFamily,
+                          color: textColor,
+                          lineHeight: 1.45,
+                          margin: 0,
+                        },
+                        children: wrapText(slide.body, 140),
+                      },
+                    }
+                  : null,
+              ].filter(Boolean),
+            },
+          },
+        ],
+      },
+    }) as ReactNode,
+    { width: 1080, height: 1080, fonts: fonts.satorifonts }
+  );
+
+  return Buffer.from(new Resvg(svg).render().asPng());
+}
+
 // ── Carousel slide template (1080×1080) ───────────────────────────────────────
 async function renderCarouselSlide(
   slide: CarouselSlide,
@@ -500,6 +692,10 @@ async function renderCarouselSlide(
   const isFirst = slideIndex === 0;
   const style = cleanStyle(rawStyle);
   const fonts = await buildFontSet(style);
+
+  if (!isFirst && photoB64) {
+    return renderProductSlide(slide, slideIndex, totalSlides, photoB64, style, fonts);
+  }
 
   const bgColor = style.backgroundColor ?? brandColors.primary;
   // Cover slide: text over photo/brand colour → scrim box. Content slides: text on plain slide background.
@@ -517,8 +713,6 @@ async function renderCarouselSlide(
     textColor = ensureContrast(style.textColor ?? (darkBg ? "#f2f2f2" : "#333333"), textBg, BODY_MIN);
   }
 
-  const contentSlideWithPhoto = !isFirst && photoB64;
-
   const svg = await satori(
     ({
       type: "div",
@@ -534,7 +728,7 @@ async function renderCarouselSlide(
           overflow: "hidden",
         },
         children: [
-          // Photo
+          // Full-bleed photo (cover slide only; content slides with a photo use renderProductSlide)
           photoB64
             ? {
                 type: "img",
@@ -545,9 +739,9 @@ async function renderCarouselSlide(
                     top: 0,
                     left: 0,
                     width: 1080,
-                    height: isFirst ? 1080 : 520,
+                    height: 1080,
                     objectFit: "cover",
-                    opacity: isFirst && scrim.dark ? 0.6 : 1,
+                    opacity: scrim.dark ? 0.6 : 1,
                   },
                 },
               }
@@ -570,26 +764,9 @@ async function renderCarouselSlide(
                   },
                 }
               : null
-            // Content slide with photo: white fade at photo/text boundary
-            : contentSlideWithPhoto
-            ? {
-                type: "div",
-                props: {
-                  style: {
-                    display: "flex",
-                    position: "absolute",
-                    top: 380,
-                    left: 0,
-                    right: 0,
-                    height: 160,
-                    // Fade from the bg colour at 0 alpha — plain "transparent" is black and leaves a grey band
-                    backgroundImage: `linear-gradient(rgba(${(parseColor(slideBg) ?? [255, 255, 255]).join(",")},0), ${slideBg})`,
-                  },
-                },
-              }
             : null,
           // Accent bar on non-cover slides without photo
-          !isFirst && !photoB64
+          !isFirst
             ? {
                 type: "div",
                 props: {
@@ -613,8 +790,6 @@ async function renderCarouselSlide(
                 position: "absolute",
                 ...(isFirst
                   ? { bottom: 80, left: 72, right: 72 }
-                  : contentSlideWithPhoto
-                  ? { top: 520, bottom: 0, left: 56, right: 56 }
                   : { top: 0, bottom: 0, left: 80, right: 60 }),
                 display: "flex",
                 flexDirection: "column",
