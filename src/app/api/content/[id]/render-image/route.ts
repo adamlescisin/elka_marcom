@@ -121,7 +121,7 @@ export async function POST(
       data: { assets: JSON.stringify(assets) },
     });
 
-    return NextResponse.json({ ok: true, urls: result.urls, assets, _diag });
+    return NextResponse.json({ ok: true, urls: result.urls, assets, warnings: result.warnings, _diag });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Chyba renderování.";
     return NextResponse.json({ error: message }, { status: 500 });

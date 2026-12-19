@@ -29,6 +29,7 @@ export interface RenderInput {
 export interface RenderResult {
   paths: string[]; // absolute paths to generated PNGs
   urls: string[];  // public URLs (/uploads/...)
+  warnings: string[]; // e.g. a chosen font lacking Czech letters
 }
 
 const OUTPUT_DIR = path.join(process.cwd(), "public", "uploads");
@@ -125,12 +126,80 @@ async function loadCustomFont(name: string, weight: 400 | 700): Promise<ArrayBuf
   return null;
 }
 
+// ── Glyph coverage (reads the TrueType/OpenType cmap table) ───────────────────
+const CZECH_GLYPHS = "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ";
+
+// Returns the characters of `chars` that the font has no glyph for, or null if unreadable.
+function missingGlyphs(font: ArrayBuffer, chars: string): string[] | null {
+  try {
+    const v = new DataView(font);
+    const numTables = v.getUint16(4);
+    let cmap = -1;
+    for (let i = 0; i < numTables; i++) {
+      const rec = 12 + i * 16;
+      if (String.fromCharCode(v.getUint8(rec), v.getUint8(rec + 1), v.getUint8(rec + 2), v.getUint8(rec + 3)) === "cmap") {
+        cmap = v.getUint32(rec + 8);
+        break;
+      }
+    }
+    if (cmap < 0) return null;
+
+    // Prefer a full-Unicode (format 12) subtable, else BMP (format 4)
+    let sub4 = -1, sub12 = -1;
+    const n = v.getUint16(cmap + 2);
+    for (let i = 0; i < n; i++) {
+      const rec = cmap + 4 + i * 8;
+      const platform = v.getUint16(rec), encoding = v.getUint16(rec + 2);
+      if (platform !== 0 && !(platform === 3 && (encoding === 1 || encoding === 10))) continue;
+      const off = cmap + v.getUint32(rec + 4);
+      const format = v.getUint16(off);
+      if (format === 12) sub12 = off;
+      else if (format === 4) sub4 = off;
+    }
+
+    const has = (cp: number): boolean => {
+      if (sub12 >= 0) {
+        const groups = v.getUint32(sub12 + 12);
+        for (let g = 0; g < groups; g++) {
+          const p = sub12 + 16 + g * 12;
+          if (cp >= v.getUint32(p) && cp <= v.getUint32(p + 4)) return true;
+        }
+        return false;
+      }
+      if (sub4 < 0) return false;
+      const segX2 = v.getUint16(sub4 + 6);
+      const ends = sub4 + 14, starts = ends + segX2 + 2, deltas = starts + segX2, ranges = deltas + segX2;
+      for (let s = 0; s < segX2; s += 2) {
+        const end = v.getUint16(ends + s);
+        if (cp > end) continue;
+        const start = v.getUint16(starts + s);
+        if (cp < start) return false;
+        const rangeOffset = v.getUint16(ranges + s);
+        if (rangeOffset === 0) return ((cp + v.getInt16(deltas + s)) & 0xffff) !== 0;
+        const glyph = v.getUint16(ranges + s + rangeOffset + (cp - start) * 2);
+        return glyph !== 0;
+      }
+      return false;
+    };
+    return [...chars].filter((c) => !has(c.codePointAt(0)!));
+  } catch {
+    return null;
+  }
+}
+
+// Google Fonts serves some families in an old version without Central European letters.
+// These substitutes are the same design with full coverage.
+const FONT_SUBSTITUTES: Record<string, string> = {
+  lato: "Carlito", // Carlito is built from Lato 2.0
+};
+
 type SatoriFont = { name: string; data: ArrayBuffer; weight: 400 | 700; style: "normal" };
 
 interface FontSet {
   headingFamily: string;
   bodyFamily: string;
   satorifonts: SatoriFont[];
+  warnings: string[];
 }
 
 async function buildFontSet(style?: BrandStyle): Promise<FontSet> {
@@ -139,25 +208,53 @@ async function buildFontSet(style?: BrandStyle): Promise<FontSet> {
     { name: "Base", data: baseFont, weight: 400, style: "normal" },
     { name: "Base", data: baseFont, weight: 700, style: "normal" },
   ];
+  const warnings: string[] = [];
+
+  async function loadPair(name: string) {
+    const regular = await loadCustomFont(name, 400);
+    const bold = (await loadCustomFont(name, 700)) ?? regular;
+    return regular || bold ? { regular: (regular ?? bold)!, bold: bold! } : null;
+  }
 
   async function register(family?: string): Promise<string> {
     const name = family?.trim();
     if (!name) return "Base";
     if (satorifonts.some((f) => f.name === name)) return name;
-    const regular = await loadCustomFont(name, 400);
-    const bold = (await loadCustomFont(name, 700)) ?? regular;
-    if (!regular && !bold) {
-      console.warn(`[image-renderer] Font "${name}" not found in assets/ or Google Fonts — using fallback`);
+
+    let pair = await loadPair(name);
+    if (!pair) {
+      warnings.push(`Font „${name}“ nebyl nalezen (assets/ ani Google Fonts) — použit náhradní font.`);
       return "Base";
     }
-    satorifonts.push({ name, data: (regular ?? bold)!, weight: 400, style: "normal" });
-    satorifonts.push({ name, data: bold!, weight: 700, style: "normal" });
+
+    const missing = missingGlyphs(pair.regular, CZECH_GLYPHS) ?? [];
+    if (missing.length) {
+      const substitute = FONT_SUBSTITUTES[name.toLowerCase()];
+      const subPair = substitute ? await loadPair(substitute) : null;
+      if (subPair && (missingGlyphs(subPair.regular, CZECH_GLYPHS) ?? ["?"]).length === 0) {
+        pair = subPair;
+      } else {
+        warnings.push(
+          `Font „${name}“ neobsahuje znaky ${missing.join(" ")} — zobrazí se jiným fontem. Zvolte font s podporou češtiny.`
+        );
+      }
+    }
+
+    // Registered under the requested name so headings/body keep referring to it
+    satorifonts.push({ name, data: pair.regular, weight: 400, style: "normal" });
+    satorifonts.push({ name, data: pair.bold, weight: 700, style: "normal" });
     return name;
   }
 
   const headingFamily = await register(style?.headingFont);
   const bodyFamily = await register(style?.textFont);
-  return { headingFamily, bodyFamily, satorifonts };
+  for (const w of warnings) console.warn(`[image-renderer] ${w}`);
+  return { headingFamily, bodyFamily, satorifonts, warnings };
+}
+
+// Font sizes: brand/post setting if given, else the template's default
+function sizes(style: BrandStyle, headingDefault: number, textDefault: number) {
+  return { headingSize: style.headingSize ?? headingDefault, textSize: style.textSize ?? textDefault };
 }
 
 // ── Contrast helpers (WCAG relative luminance) ────────────────────────────────
@@ -190,6 +287,14 @@ export function cleanStyle(style?: BrandStyle | null): BrandStyle {
     const v = style[key]?.trim();
     if (v) out[key] = v;
   }
+  const clampSize = (v: unknown, min: number, max: number) => {
+    const n = typeof v === "string" ? parseFloat(v) : typeof v === "number" ? v : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.round(Math.min(max, Math.max(min, n))) : undefined;
+  };
+  const hs = clampSize(style.headingSize, 24, 96);
+  const ts = clampSize(style.textSize, 16, 60);
+  if (hs) out.headingSize = hs;
+  if (ts) out.textSize = ts;
   return out;
 }
 
@@ -404,6 +509,7 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
   const caption = wrapText(copy.caption ?? "", 200);
   const cta = stripEmoji(copy.cta ?? "");
   const fonts = await buildFontSet(style);
+  const sz = sizes(style, 44, 32);
 
   const bgColor = style.backgroundColor ?? brandColors.primary;
   const { scrim, headingColor, textColor } = resolveTextOnScrim(style);
@@ -496,7 +602,7 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
                   type: "p",
                   props: {
                     style: {
-                      fontSize: 44,
+                      fontSize: sz.headingSize,
                       fontWeight: 700,
                       fontFamily: fonts.headingFamily,
                       color: headingColor,
@@ -511,7 +617,8 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
                       type: "p",
                       props: {
                         style: {
-                          fontSize: 28,
+                          fontSize: sz.textSize,
+                          lineHeight: 1.4,
                           fontFamily: fonts.bodyFamily,
                           color: textColor,
                           fontWeight: 600,
@@ -594,8 +701,9 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
 // ── Carousel product slide (slides 2+ with a photo) ───────────────────────────
 // Photo in a large inset card (whole product visible), compact text block underneath.
 const PS_MARGIN = 56;
-const PS_CARD_H = 670;
-const PS_TEXT_TOP = PS_MARGIN + PS_CARD_H + 40;
+const PS_CARD_MAX_H = 670;
+const PS_CARD_MIN_H = 380;
+const PS_GAP = 40;
 
 async function renderProductSlide(
   slide: CarouselSlide,
@@ -617,6 +725,19 @@ async function renderProductSlide(
   const showWhole = edges?.plain ?? false;
   const cardBg = showWhole ? edges!.color : slideBg;
   const cardW = 1080 - PS_MARGIN * 2;
+
+  // Size the photo card to leave room for the text at the chosen font sizes
+  const sz = sizes(style, 42, 26);
+  const headline = wrapText(slide.headline ?? "", 70);
+  const body = slide.body ? wrapText(slide.body, 140) : "";
+  const textW = 1080 - (PS_MARGIN + 8) * 2;
+  const estLines = (t: string, size: number, charW: number) => (t ? Math.ceil((t.length * size * charW) / textW) : 0);
+  const textH =
+    5 + 14 + estLines(headline, sz.headingSize, 0.52) * sz.headingSize * 1.15 +
+    (body ? 14 + estLines(body, sz.textSize, 0.5) * sz.textSize * 1.45 : 0);
+  const cardH = Math.round(Math.min(PS_CARD_MAX_H, Math.max(PS_CARD_MIN_H, 1080 - PS_MARGIN * 2 - PS_GAP - textH)));
+  const textTop = PS_MARGIN + cardH + PS_GAP;
+
   const imgSrc = showWhole ? await trimBackdrop(photoB64, edges!.color) : photoB64;
   // Breathing room between the trimmed product and the card edge
   const inset = showWhole ? 24 : 0;
@@ -644,7 +765,7 @@ async function renderProductSlide(
                 top: PS_MARGIN,
                 left: PS_MARGIN,
                 width: cardW,
-                height: PS_CARD_H,
+                height: cardH,
                 display: "flex",
                 backgroundColor: cardBg,
                 borderRadius: 28,
@@ -660,7 +781,7 @@ async function renderProductSlide(
                     top: inset,
                     left: inset,
                     width: cardW - inset * 2,
-                    height: PS_CARD_H - inset * 2,
+                    height: cardH - inset * 2,
                     objectFit: showWhole ? "contain" : "cover",
                   },
                 },
@@ -698,7 +819,7 @@ async function renderProductSlide(
             props: {
               style: {
                 position: "absolute",
-                top: PS_TEXT_TOP,
+                top: textTop,
                 left: PS_MARGIN + 8,
                 right: PS_MARGIN + 8,
                 bottom: PS_MARGIN - 8,
@@ -717,28 +838,28 @@ async function renderProductSlide(
                   type: "p",
                   props: {
                     style: {
-                      fontSize: 42,
+                      fontSize: sz.headingSize,
                       fontWeight: 700,
                       fontFamily: fonts.headingFamily,
                       color: headingColor,
                       lineHeight: 1.15,
                       margin: 0,
                     },
-                    children: wrapText(slide.headline ?? "", 70),
+                    children: headline,
                   },
                 },
-                slide.body
+                body
                   ? {
                       type: "p",
                       props: {
                         style: {
-                          fontSize: 26,
+                          fontSize: sz.textSize,
                           fontFamily: fonts.bodyFamily,
                           color: textColor,
                           lineHeight: 1.45,
                           margin: 0,
                         },
-                        children: wrapText(slide.body, 140),
+                        children: body,
                       },
                     }
                   : null,
@@ -771,6 +892,9 @@ async function renderCarouselSlide(
   if (!isFirst && photoB64) {
     return renderProductSlide(slide, slideIndex, totalSlides, photoB64, style, fonts);
   }
+  // Cover heading stays a step larger than the chosen heading size
+  const sz = sizes(style, 44, 30);
+  const headingPx = isFirst ? Math.round(sz.headingSize * 1.18) : sz.headingSize;
 
   const bgColor = style.backgroundColor ?? brandColors.primary;
   // Cover slide: text over photo/brand colour → scrim box. Content slides: text on plain slide background.
@@ -884,7 +1008,7 @@ async function renderCarouselSlide(
                   type: "p",
                   props: {
                     style: {
-                      fontSize: isFirst ? 52 : 44,
+                      fontSize: headingPx,
                       fontWeight: 700,
                       fontFamily: fonts.headingFamily,
                       color: headingColor,
@@ -899,7 +1023,7 @@ async function renderCarouselSlide(
                       type: "p",
                       props: {
                         style: {
-                          fontSize: 28,
+                          fontSize: sz.textSize,
                           fontFamily: fonts.bodyFamily,
                           color: textColor,
                           lineHeight: 1.5,
@@ -996,7 +1120,9 @@ export async function renderContentImage(input: RenderInput): Promise<RenderResu
     urls.push(`/api/uploads/${filename}`);
   }
 
-  return { paths, urls };
+  // Fonts are cached, so this only re-reads the warnings from the set used above
+  const { warnings } = await buildFontSet(cleanStyle(input.style));
+  return { paths, urls, warnings };
 }
 
 export function defaultBrandColors(dna: { colors?: string[] }): {

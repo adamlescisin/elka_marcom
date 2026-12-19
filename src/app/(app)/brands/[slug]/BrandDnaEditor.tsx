@@ -260,9 +260,39 @@ export default function BrandDnaEditor({ brand, initialDna, initialGoldExamples 
               </div>
             ))}
           </div>
+          {/* Font sizes */}
+          <div className="grid grid-cols-2 gap-3">
+            {(
+              [
+                { key: "headingSize", label: "Velikost nadpisu (px)", placeholder: "44", min: 24, max: 96 },
+                { key: "textSize", label: "Velikost textu (px)", placeholder: "32", min: 16, max: 60 },
+              ] as const
+            ).map(({ key, label, placeholder, min, max }) => (
+              <div key={key}>
+                <label className="block text-xs font-medium text-zinc-400 mb-1.5">{label}</label>
+                <input
+                  type="number"
+                  min={min}
+                  max={max}
+                  value={dna.style?.[key] ?? ""}
+                  onChange={(e) =>
+                    setDna((prev) => {
+                      const style = { ...prev.style };
+                      if (e.target.value === "") delete style[key];
+                      else style[key] = Number(e.target.value);
+                      return { ...prev, style };
+                    })
+                  }
+                  placeholder={`výchozí ${placeholder}`}
+                  className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-zinc-100 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            ))}
+          </div>
           <p className="text-xs text-zinc-600">
-            Fonty jsou aplikovány pokud je soubor .ttf umístěn v adresáři{" "}
-            <code className="font-mono">assets/</code>. Barvy se použijí ihned.
+            Fonty se stahují z Google Fonts podle názvu (nebo ze souboru .ttf v{" "}
+            <code className="font-mono">assets/</code>). Velikosti jsou v px na obrázku 1080×1080;
+            prázdné pole = výchozí velikost šablony.
           </p>
         </div>
       </div>

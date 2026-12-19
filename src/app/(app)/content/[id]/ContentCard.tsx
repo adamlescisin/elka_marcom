@@ -88,9 +88,9 @@ export default function ContentCard({ content }: ContentCardProps) {
   const [savingStyle, setSavingStyle] = useState(false);
   const [showStylePanel, setShowStylePanel] = useState(false);
 
-  function flash(msg: string) {
+  function flash(msg: string, ms = 3500) {
     setMessage(msg);
-    setTimeout(() => setMessage(""), 3500);
+    setTimeout(() => setMessage(""), ms);
   }
 
   async function saveEdits() {
@@ -129,7 +129,9 @@ export default function ContentCard({ content }: ContentCardProps) {
       const data = await res.json();
       setGeneratedAssets(data.assets ?? []);
       setActiveSlide(0);
-      flash("Obrázek vygenerován!");
+      const warnings: string[] = data.warnings ?? [];
+      if (warnings.length) flash(`Obrázek vygenerován. Upozornění: ${warnings.join(" ")}`, 12000);
+      else flash("Obrázek vygenerován!");
     } else {
       const data = await res.json();
       flash(data.error ?? "Chyba generování obrázku.");
@@ -237,8 +239,14 @@ export default function ContentCard({ content }: ContentCardProps) {
     setSavingStyle(false);
   }
 
-  function updateStyle(key: keyof BrandStyle, value: string) {
-    setStyleOverrides((prev) => ({ ...prev, [key]: value }));
+  // Empty value removes the override so the brand setting applies again
+  function updateStyle(key: keyof BrandStyle, value: string | number | undefined) {
+    setStyleOverrides((prev) => {
+      const next = { ...prev };
+      if (value === "" || value === undefined || (typeof value === "number" && Number.isNaN(value))) delete next[key];
+      else (next as Record<string, unknown>)[key] = value;
+      return next;
+    });
   }
 
   function updateSlide(index: number, field: keyof CarouselSlide, value: string) {
@@ -610,6 +618,29 @@ export default function ContentCard({ content }: ContentCardProps) {
                         value={(styleOverrides[key] as string) ?? ""}
                         onChange={(e) => updateStyle(key, e.target.value)}
                         placeholder={placeholder}
+                        className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Font sizes */}
+                <div className="grid grid-cols-2 gap-3">
+                  {(
+                    [
+                      { key: "headingSize" as const, label: "Velikost nadpisu (px)", placeholder: "44", min: 24, max: 96 },
+                      { key: "textSize" as const, label: "Velikost textu (px)", placeholder: "32", min: 16, max: 60 },
+                    ]
+                  ).map(({ key, label, placeholder, min, max }) => (
+                    <div key={key}>
+                      <label className="block text-xs text-zinc-500 mb-1">{label}</label>
+                      <input
+                        type="number"
+                        min={min}
+                        max={max}
+                        value={styleOverrides[key] ?? ""}
+                        onChange={(e) => updateStyle(key, e.target.value === "" ? undefined : Number(e.target.value))}
+                        placeholder={`výchozí ${placeholder}`}
                         className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-500"
                       />
                     </div>

@@ -4,6 +4,8 @@ export interface BrandStyle {
   textColor?: string;
   headingFont?: string;
   textFont?: string;
+  headingSize?: number; // px on the 1080×1080 canvas
+  textSize?: number;    // px on the 1080×1080 canvas
 }
 
 export interface BrandDNA {
