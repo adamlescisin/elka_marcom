@@ -48,3 +48,6 @@ next-env.d.ts
 prisma/*.db
 prisma/*.db-shm
 prisma/*.db-wal
+
+# Font cache downloaded at render time
+/assets/fonts/

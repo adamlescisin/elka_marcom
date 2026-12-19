@@ -66,61 +66,147 @@ async function getBaseFont(): Promise<ArrayBuffer> {
   throw new Error("Nenalezen žádný font. Uložte Inter-Regular.ttf do assets/");
 }
 
-// Try to load a named font from assets/ — returns null if not found
-async function loadCustomFont(name: string): Promise<ArrayBuffer | null> {
-  if (customFontCache.has(name)) return customFontCache.get(name)!;
-  const variants = [
-    `${name}.ttf`,
-    `${name}-Regular.ttf`,
-    `${name.replace(/ /g, "")}.ttf`,
-    `${name.replace(/ /g, "")}-Regular.ttf`,
-    `${name.replace(/ /g, "-")}.ttf`,
-    `${name.replace(/ /g, "-")}-Regular.ttf`,
+function toArrayBuffer(buf: Buffer): ArrayBuffer {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+}
+
+// Satori needs ttf/otf/woff. Google Fonts serves a single full .ttf (incl. latin-ext) to non-browser clients.
+async function fetchGoogleFont(family: string, weight: number): Promise<Buffer | null> {
+  try {
+    const cssUrl = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family).replace(/%20/g, "+")}:wght@${weight}`;
+    const cssRes = await fetch(cssUrl, { headers: { "User-Agent": "node" }, signal: AbortSignal.timeout(8000) });
+    if (!cssRes.ok) return null;
+    const match = (await cssRes.text()).match(/src:\s*url\(([^)]+)\)\s*format\('(?:truetype|opentype|woff)'\)/);
+    if (!match) return null;
+    const fontRes = await fetch(match[1], { signal: AbortSignal.timeout(15000) });
+    if (!fontRes.ok) return null;
+    return Buffer.from(await fontRes.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+// Load a named font at a given weight: assets/ first, then Google Fonts (cached to assets/fonts/)
+async function loadCustomFont(name: string, weight: 400 | 700): Promise<ArrayBuffer | null> {
+  const key = `${name}|${weight}`;
+  if (customFontCache.has(key)) return customFontCache.get(key)!;
+
+  const compact = name.replace(/\s+/g, "");
+  const dashed = name.replace(/\s+/g, "-");
+  const weightSuffix = weight === 700 ? "Bold" : "Regular";
+  const localCandidates = [
+    path.join(ASSETS_DIR, "fonts", `${dashed}-${weight}.ttf`),
+    ...[name, compact, dashed].flatMap((n) => [
+      path.join(ASSETS_DIR, `${n}-${weightSuffix}.ttf`),
+      path.join(ASSETS_DIR, `${n}.ttf`),
+    ]),
   ];
-  for (const filename of variants) {
+  for (const p of localCandidates) {
     try {
-      const buf = await fs.readFile(path.join(ASSETS_DIR, filename));
-      const data = buf.buffer as ArrayBuffer;
-      customFontCache.set(name, data);
+      const data = toArrayBuffer(await fs.readFile(p));
+      customFontCache.set(key, data);
       return data;
     } catch {}
   }
-  customFontCache.set(name, null);
+
+  const downloaded = await fetchGoogleFont(name, weight);
+  if (downloaded) {
+    try {
+      await fs.mkdir(path.join(ASSETS_DIR, "fonts"), { recursive: true });
+      await fs.writeFile(path.join(ASSETS_DIR, "fonts", `${dashed}-${weight}.ttf`), downloaded);
+    } catch {}
+    const data = toArrayBuffer(downloaded);
+    customFontCache.set(key, data);
+    return data;
+  }
+
+  // Don't cache failures permanently — a later render may have network again
   return null;
 }
 
+type SatoriFont = { name: string; data: ArrayBuffer; weight: 400 | 700; style: "normal" };
+
 interface FontSet {
-  headingData: ArrayBuffer;
-  bodyData: ArrayBuffer;
   headingFamily: string;
   bodyFamily: string;
-  satorifonts: { name: string; data: ArrayBuffer; weight: 400 | 700; style: "normal" }[];
+  satorifonts: SatoriFont[];
 }
 
 async function buildFontSet(style?: BrandStyle): Promise<FontSet> {
   const baseFont = await getBaseFont();
-  const headingCustom = style?.headingFont ? await loadCustomFont(style.headingFont) : null;
-  const bodyCustom = style?.textFont ? await loadCustomFont(style.textFont) : null;
+  const satorifonts: SatoriFont[] = [
+    { name: "Base", data: baseFont, weight: 400, style: "normal" },
+    { name: "Base", data: baseFont, weight: 700, style: "normal" },
+  ];
 
-  const headingData = headingCustom ?? baseFont;
-  const bodyData = bodyCustom ?? baseFont;
-  const headingFamily = headingCustom ? (style!.headingFont as string) : "Base";
-  const bodyFamily = bodyCustom ? (style!.textFont as string) : "Base";
-
-  // Deduplicate font registrations
-  const fontMap = new Map<ArrayBuffer, string>();
-  fontMap.set(baseFont, "Base");
-  if (headingCustom) fontMap.set(headingCustom, headingFamily);
-  if (bodyCustom && bodyCustom !== headingCustom) fontMap.set(bodyCustom, bodyFamily);
-
-  const satorifonts: FontSet["satorifonts"] = [];
-  for (const [data, name] of fontMap) {
-    satorifonts.push({ name, data, weight: 400, style: "normal" });
-    satorifonts.push({ name, data, weight: 700, style: "normal" });
+  async function register(family?: string): Promise<string> {
+    const name = family?.trim();
+    if (!name) return "Base";
+    if (satorifonts.some((f) => f.name === name)) return name;
+    const regular = await loadCustomFont(name, 400);
+    const bold = (await loadCustomFont(name, 700)) ?? regular;
+    if (!regular && !bold) {
+      console.warn(`[image-renderer] Font "${name}" not found in assets/ or Google Fonts — using fallback`);
+      return "Base";
+    }
+    satorifonts.push({ name, data: (regular ?? bold)!, weight: 400, style: "normal" });
+    satorifonts.push({ name, data: bold!, weight: 700, style: "normal" });
+    return name;
   }
 
-  return { headingData, bodyData, headingFamily, bodyFamily, satorifonts };
+  const headingFamily = await register(style?.headingFont);
+  const bodyFamily = await register(style?.textFont);
+  return { headingFamily, bodyFamily, satorifonts };
 }
+
+// ── Contrast helpers (WCAG relative luminance) ────────────────────────────────
+type RGB = [number, number, number];
+
+function parseColor(c?: string): RGB | null {
+  if (!c) return null;
+  const hex = c.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const h = hex[1].length === 3 ? hex[1].split("").map((x) => x + x).join("") : hex[1];
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  const rgb = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  return rgb ? [+rgb[1], +rgb[2], +rgb[3]] : null;
+}
+
+function luminance([r, g, b]: RGB): number {
+  const f = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+function contrastRatio(a: RGB, b: RGB): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// Keep the requested hue but push it toward white/black until it meets the contrast ratio
+function ensureContrast(color: string, bg: RGB, min = 4.5): string {
+  const rgb = parseColor(color);
+  if (!rgb) return color;
+  if (contrastRatio(rgb, bg) >= min) return color;
+  const target: RGB = luminance(bg) > 0.4 ? [0, 0, 0] : [255, 255, 255];
+  for (let t = 0.1; t <= 1.001; t += 0.1) {
+    const mixed = rgb.map((v, i) => Math.round(v + (target[i] - v) * t)) as RGB;
+    if (contrastRatio(mixed, bg) >= min) return `rgb(${mixed.join(",")})`;
+  }
+  return luminance(bg) > 0.4 ? "#000000" : "#ffffff";
+}
+
+// Text over a photo sits on a black scrim of this opacity. Contrast is checked against the
+// worst case: a pure-white photo pixel under the scrim.
+const SCRIM_ALPHA = 0.68;
+const SCRIM_WORST_BG: RGB = [
+  Math.round(255 * (1 - SCRIM_ALPHA)),
+  Math.round(255 * (1 - SCRIM_ALPHA)),
+  Math.round(255 * (1 - SCRIM_ALPHA)),
+];
 
 function detectMime(buf: Buffer): string {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
@@ -174,9 +260,9 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
   const fonts = await buildFontSet(style);
 
   const bgColor = style?.backgroundColor ?? brandColors.primary;
-  // When a photo is present, default to white text for contrast; brand color only on solid bg
-  const headingColor = style?.headingColor ?? "#ffffff";
-  const textColor = style?.textColor ?? (photoB64 ? "rgba(255,255,255,0.9)" : brandColors.accent);
+  // Text always sits on the dark scrim, so force readable colours against it
+  const headingColor = ensureContrast(style?.headingColor ?? "#ffffff", SCRIM_WORST_BG);
+  const textColor = ensureContrast(style?.textColor ?? "#f2f2f2", SCRIM_WORST_BG);
 
   const svg = await satori(
     ({
@@ -252,14 +338,12 @@ async function renderSinglePost(input: RenderInput): Promise<Buffer> {
                 display: "flex",
                 flexDirection: "column",
                 gap: 18,
-                ...(photoB64 ? {
-                  backgroundColor: "rgba(0,0,0,0.42)",
-                  borderRadius: 20,
-                  paddingLeft: 40,
-                  paddingRight: 40,
-                  paddingTop: 36,
-                  paddingBottom: 36,
-                } : {}),
+                backgroundColor: `rgba(0,0,0,${SCRIM_ALPHA})`,
+                borderRadius: 20,
+                paddingLeft: 40,
+                paddingRight: 40,
+                paddingTop: 36,
+                paddingBottom: 36,
               },
               children: [
                 {
@@ -375,9 +459,13 @@ async function renderCarouselSlide(
   const fonts = await buildFontSet(style);
 
   const bgColor = style?.backgroundColor ?? brandColors.primary;
-  // On photo slides default to white; on content slides (non-first, no photo) default to dark
-  const headingColor = style?.headingColor ?? (isFirst || photoB64 ? "#ffffff" : "#111111");
-  const textColor = style?.textColor ?? (isFirst || photoB64 ? "rgba(255,255,255,0.9)" : "#444444");
+  // Cover slide: text over photo/brand colour → dark scrim. Content slides: text on plain slide background.
+  const textOnScrim = isFirst;
+  const slideBg = isFirst ? bgColor : (style?.backgroundColor ?? "#ffffff");
+  const textBg: RGB = textOnScrim ? SCRIM_WORST_BG : (parseColor(slideBg) ?? [255, 255, 255]);
+  const darkBg = luminance(textBg) < 0.4;
+  const headingColor = ensureContrast(style?.headingColor ?? (darkBg ? "#ffffff" : "#111111"), textBg);
+  const textColor = ensureContrast(style?.textColor ?? (darkBg ? "#f2f2f2" : "#333333"), textBg);
 
   const contentSlideWithPhoto = !isFirst && photoB64;
 
@@ -388,7 +476,7 @@ async function renderCarouselSlide(
         style: {
           width: 1080,
           height: 1080,
-          backgroundColor: isFirst ? bgColor : (style?.backgroundColor ? bgColor : "#ffffff"),
+          backgroundColor: slideBg,
           display: "flex",
           flexDirection: "column",
           fontFamily: fonts.bodyFamily,
@@ -442,7 +530,8 @@ async function renderCarouselSlide(
                     left: 0,
                     right: 0,
                     height: 160,
-                    backgroundImage: `linear-gradient(transparent, ${style?.backgroundColor ?? "#ffffff"})`,
+                    // Fade from the bg colour at 0 alpha — plain "transparent" is black and leaves a grey band
+                    backgroundImage: `linear-gradient(rgba(${(parseColor(slideBg) ?? [255, 255, 255]).join(",")},0), ${slideBg})`,
                   },
                 },
               }
@@ -479,14 +568,13 @@ async function renderCarouselSlide(
                 flexDirection: "column",
                 justifyContent: isFirst ? "flex-end" : "center",
                 gap: 20,
-                // Scrim on photo slides (cover + content-with-photo)
-                ...(photoB64 ? {
-                  backgroundColor: "rgba(0,0,0,0.45)",
-                  borderRadius: isFirst ? 20 : 16,
+                ...(textOnScrim ? {
+                  backgroundColor: `rgba(0,0,0,${SCRIM_ALPHA})`,
+                  borderRadius: 20,
                   paddingLeft: 44,
                   paddingRight: 44,
-                  paddingTop: isFirst ? 40 : 32,
-                  paddingBottom: isFirst ? 40 : 32,
+                  paddingTop: 40,
+                  paddingBottom: 40,
                 } : {}),
               },
               children: [
