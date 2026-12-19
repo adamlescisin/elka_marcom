@@ -31,47 +31,95 @@ export interface RenderResult {
 }
 
 const OUTPUT_DIR = path.join(process.cwd(), "public", "uploads");
+const ASSETS_DIR = path.join(process.cwd(), "assets");
 
-// Embedded Inter font subset (Latin) — loaded once
-let fontData: ArrayBuffer | null = null;
+// Base font cache (Arial/Inter fallback)
+let baseFontData: ArrayBuffer | null = null;
+// Named custom font cache
+const customFontCache = new Map<string, ArrayBuffer | null>();
 
-async function getFont(): Promise<ArrayBuffer> {
-  if (fontData) return fontData;
-  // Use system font fallback path — on Mac/Linux
+async function getBaseFont(): Promise<ArrayBuffer> {
+  if (baseFontData) return baseFontData;
   const candidates = [
-    // macOS system fonts (multiple common paths across versions)
+    path.join(ASSETS_DIR, "Inter-Regular.ttf"),
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "/Library/Fonts/Arial.ttf",
     "/System/Library/Fonts/Arial.ttf",
-    // Linux
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-    // Project-local asset
-    path.join(process.cwd(), "assets", "Inter-Regular.ttf"),
   ];
   for (const p of candidates) {
     try {
       const buf = await fs.readFile(p);
-      fontData = buf.buffer as ArrayBuffer;
-      return fontData;
+      baseFontData = buf.buffer as ArrayBuffer;
+      return baseFontData;
     } catch {}
   }
-  // Fallback: download Inter from npm if nothing found
-  const interPath = path.join(
-    process.cwd(),
-    "node_modules",
-    "@fontsource",
-    "inter",
-    "files",
-    "inter-latin-400-normal.woff"
-  );
+  // npm @fontsource/inter fallback
+  const interPath = path.join(process.cwd(), "node_modules", "@fontsource", "inter", "files", "inter-latin-400-normal.woff");
   try {
     const buf = await fs.readFile(interPath);
-    fontData = buf.buffer as ArrayBuffer;
-    return fontData;
+    baseFontData = buf.buffer as ArrayBuffer;
+    return baseFontData;
   } catch {}
-  throw new Error("Nenalezen žádný font pro generování obrázků. Uložte Inter-Regular.ttf do assets/");
+  throw new Error("Nenalezen žádný font. Uložte Inter-Regular.ttf do assets/");
+}
+
+// Try to load a named font from assets/ — returns null if not found
+async function loadCustomFont(name: string): Promise<ArrayBuffer | null> {
+  if (customFontCache.has(name)) return customFontCache.get(name)!;
+  const variants = [
+    `${name}.ttf`,
+    `${name}-Regular.ttf`,
+    `${name.replace(/ /g, "")}.ttf`,
+    `${name.replace(/ /g, "")}-Regular.ttf`,
+    `${name.replace(/ /g, "-")}.ttf`,
+    `${name.replace(/ /g, "-")}-Regular.ttf`,
+  ];
+  for (const filename of variants) {
+    try {
+      const buf = await fs.readFile(path.join(ASSETS_DIR, filename));
+      const data = buf.buffer as ArrayBuffer;
+      customFontCache.set(name, data);
+      return data;
+    } catch {}
+  }
+  customFontCache.set(name, null);
+  return null;
+}
+
+interface FontSet {
+  headingData: ArrayBuffer;
+  bodyData: ArrayBuffer;
+  headingFamily: string;
+  bodyFamily: string;
+  satorifonts: { name: string; data: ArrayBuffer; weight: 400 | 700; style: "normal" }[];
+}
+
+async function buildFontSet(style?: BrandStyle): Promise<FontSet> {
+  const baseFont = await getBaseFont();
+  const headingCustom = style?.headingFont ? await loadCustomFont(style.headingFont) : null;
+  const bodyCustom = style?.textFont ? await loadCustomFont(style.textFont) : null;
+
+  const headingData = headingCustom ?? baseFont;
+  const bodyData = bodyCustom ?? baseFont;
+  const headingFamily = headingCustom ? (style!.headingFont as string) : "Base";
+  const bodyFamily = bodyCustom ? (style!.textFont as string) : "Base";
+
+  // Deduplicate font registrations
+  const fontMap = new Map<ArrayBuffer, string>();
+  fontMap.set(baseFont, "Base");
+  if (headingCustom) fontMap.set(headingCustom, headingFamily);
+  if (bodyCustom && bodyCustom !== headingCustom) fontMap.set(bodyCustom, bodyFamily);
+
+  const satorifonts: FontSet["satorifonts"] = [];
+  for (const [data, name] of fontMap) {
+    satorifonts.push({ name, data, weight: 400, style: "normal" });
+    satorifonts.push({ name, data, weight: 700, style: "normal" });
+  }
+
+  return { headingData, bodyData, headingFamily, bodyFamily, satorifonts };
 }
 
 function detectMime(buf: Buffer): string {
@@ -118,16 +166,17 @@ function wrapText(text: string, maxLen: number): string {
 }
 
 // ── Single-post template (1080×1080) ──────────────────────────────────────────
-async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<Buffer> {
+async function renderSinglePost(input: RenderInput): Promise<Buffer> {
   const { copy, brandColors, photoPath, photoUrl, productBadge, style } = input;
-  const brandName = stripEmoji(input.brandName);
   const photoB64 = await loadPhotoBase64(photoPath, photoUrl);
   const caption = wrapText(copy.caption ?? "", 200);
   const cta = stripEmoji(copy.cta ?? "");
+  const fonts = await buildFontSet(style);
 
   const bgColor = style?.backgroundColor ?? brandColors.primary;
+  // When a photo is present, default to white text for contrast; brand color only on solid bg
   const headingColor = style?.headingColor ?? "#ffffff";
-  const textColor = style?.textColor ?? brandColors.accent;
+  const textColor = style?.textColor ?? (photoB64 ? "rgba(255,255,255,0.9)" : brandColors.accent);
 
   const svg = await satori(
     ({
@@ -139,12 +188,12 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
           backgroundColor: bgColor,
           display: "flex",
           flexDirection: "column",
-          fontFamily: "Inter, Arial, sans-serif",
+          fontFamily: fonts.bodyFamily,
           position: "relative",
           overflow: "hidden",
         },
         children: [
-          // Photo background or color block
+          // Photo background or gradient block
           photoB64
             ? {
                 type: "img",
@@ -157,7 +206,8 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
                     width: 1080,
                     height: 1080,
                     objectFit: "cover",
-                    opacity: 0.55,
+                    // Lighter photo so text reads better on top
+                    opacity: 0.7,
                   },
                 },
               }
@@ -175,7 +225,7 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
                   },
                 },
               },
-          // Bottom gradient overlay
+          // Strong bottom gradient for legibility
           {
             type: "div",
             props: {
@@ -185,31 +235,40 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
                 bottom: 0,
                 left: 0,
                 right: 0,
-                height: 480,
-                backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.82))",
+                height: 580,
+                backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.92))",
               },
             },
           },
-          // Text block
+          // Text block with dark scrim behind it when photo present
           {
             type: "div",
             props: {
               style: {
                 position: "absolute",
-                bottom: 72,
-                left: 72,
-                right: 72,
+                bottom: 64,
+                left: 64,
+                right: 64,
                 display: "flex",
                 flexDirection: "column",
-                gap: 20,
+                gap: 18,
+                ...(photoB64 ? {
+                  backgroundColor: "rgba(0,0,0,0.42)",
+                  borderRadius: 20,
+                  paddingLeft: 40,
+                  paddingRight: 40,
+                  paddingTop: 36,
+                  paddingBottom: 36,
+                } : {}),
               },
               children: [
                 {
                   type: "p",
                   props: {
                     style: {
-                      fontSize: 42,
+                      fontSize: 44,
                       fontWeight: 700,
+                      fontFamily: fonts.headingFamily,
                       color: headingColor,
                       lineHeight: 1.25,
                       margin: 0,
@@ -223,9 +282,11 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
                       props: {
                         style: {
                           fontSize: 28,
+                          fontFamily: fonts.bodyFamily,
                           color: textColor,
                           fontWeight: 600,
                           margin: 0,
+                          marginTop: 4,
                         },
                         children: cta,
                       },
@@ -234,7 +295,7 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
               ].filter(Boolean),
             },
           },
-          // Product price badge (top-right, only when product data present)
+          // Product price badge (top-right)
           productBadge
             ? {
                 type: "div",
@@ -293,7 +354,7 @@ async function renderSinglePost(input: RenderInput, font: ArrayBuffer): Promise<
     {
       width: 1080,
       height: 1080,
-      fonts: [{ name: "Inter", data: font, weight: 400, style: "normal" }],
+      fonts: fonts.satorifonts,
     }
   );
 
@@ -307,15 +368,18 @@ async function renderCarouselSlide(
   totalSlides: number,
   brandName: string,
   brandColors: { primary: string; accent: string },
-  font: ArrayBuffer,
   photoB64: string | null,
   style?: BrandStyle
 ): Promise<Buffer> {
   const isFirst = slideIndex === 0;
+  const fonts = await buildFontSet(style);
 
   const bgColor = style?.backgroundColor ?? brandColors.primary;
-  const headingColor = style?.headingColor ?? (isFirst ? "#ffffff" : "#111111");
-  const textColor = style?.textColor ?? (isFirst ? "rgba(255,255,255,0.85)" : "#444444");
+  // On photo slides default to white; on content slides (non-first, no photo) default to dark
+  const headingColor = style?.headingColor ?? (isFirst || photoB64 ? "#ffffff" : "#111111");
+  const textColor = style?.textColor ?? (isFirst || photoB64 ? "rgba(255,255,255,0.9)" : "#444444");
+
+  const contentSlideWithPhoto = !isFirst && photoB64;
 
   const svg = await satori(
     ({
@@ -327,12 +391,12 @@ async function renderCarouselSlide(
           backgroundColor: isFirst ? bgColor : (style?.backgroundColor ? bgColor : "#ffffff"),
           display: "flex",
           flexDirection: "column",
-          fontFamily: "Inter, Arial, sans-serif",
+          fontFamily: fonts.bodyFamily,
           position: "relative",
           overflow: "hidden",
         },
         children: [
-          // Photo background (all slides when photo available)
+          // Photo
           photoB64
             ? {
                 type: "img",
@@ -343,15 +407,14 @@ async function renderCarouselSlide(
                     top: 0,
                     left: 0,
                     width: 1080,
-                    // Cover slides: full bleed; content slides: top half
                     height: isFirst ? 1080 : 520,
                     objectFit: "cover",
-                    opacity: isFirst ? 0.45 : 1,
+                    opacity: isFirst ? 0.6 : 1,
                   },
                 },
               }
             : null,
-          // Gradient overlay — full-slide dark fade for cover, bottom-up fade for content slides with photo
+          // Cover slide: strong bottom gradient
           isFirst
             ? {
                 type: "div",
@@ -362,12 +425,13 @@ async function renderCarouselSlide(
                     bottom: 0,
                     left: 0,
                     right: 0,
-                    height: 500,
-                    backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.75))",
+                    height: 560,
+                    backgroundImage: "linear-gradient(transparent, rgba(0,0,0,0.90))",
                   },
                 },
               }
-            : !isFirst && photoB64
+            // Content slide with photo: white fade at photo/text boundary
+            : contentSlideWithPhoto
             ? {
                 type: "div",
                 props: {
@@ -377,8 +441,8 @@ async function renderCarouselSlide(
                     top: 380,
                     left: 0,
                     right: 0,
-                    height: 140,
-                    backgroundImage: "linear-gradient(transparent, #ffffff)",
+                    height: 160,
+                    backgroundImage: `linear-gradient(transparent, ${style?.backgroundColor ?? "#ffffff"})`,
                   },
                 },
               }
@@ -400,20 +464,30 @@ async function renderCarouselSlide(
                 },
               }
             : null,
-          // Content — on photo content slides sits in the bottom half
+          // Text content
           {
             type: "div",
             props: {
               style: {
                 position: "absolute",
-                bottom: isFirst ? 80 : 0,
-                ...(!isFirst && photoB64 ? { top: 500 } : !isFirst ? { top: 0 } : {}),
-                left: isFirst ? 72 : (!isFirst && photoB64 ? 60 : 80),
-                right: isFirst ? 72 : 60,
+                ...(isFirst
+                  ? { bottom: 80, left: 72, right: 72 }
+                  : contentSlideWithPhoto
+                  ? { top: 520, bottom: 0, left: 56, right: 56 }
+                  : { top: 0, bottom: 0, left: 80, right: 60 }),
                 display: "flex",
                 flexDirection: "column",
                 justifyContent: isFirst ? "flex-end" : "center",
                 gap: 20,
+                // Scrim on photo slides (cover + content-with-photo)
+                ...(photoB64 ? {
+                  backgroundColor: "rgba(0,0,0,0.45)",
+                  borderRadius: isFirst ? 20 : 16,
+                  paddingLeft: 44,
+                  paddingRight: 44,
+                  paddingTop: isFirst ? 40 : 32,
+                  paddingBottom: isFirst ? 40 : 32,
+                } : {}),
               },
               children: [
                 {
@@ -422,6 +496,7 @@ async function renderCarouselSlide(
                     style: {
                       fontSize: isFirst ? 52 : 44,
                       fontWeight: 700,
+                      fontFamily: fonts.headingFamily,
                       color: headingColor,
                       lineHeight: 1.2,
                       margin: 0,
@@ -435,9 +510,11 @@ async function renderCarouselSlide(
                       props: {
                         style: {
                           fontSize: 28,
+                          fontFamily: fonts.bodyFamily,
                           color: textColor,
                           lineHeight: 1.5,
                           margin: 0,
+                          marginTop: 4,
                         },
                         children: wrapText(slide.body ?? "", 160),
                       },
@@ -457,6 +534,12 @@ async function renderCarouselSlide(
                 display: "flex",
                 gap: 8,
                 alignItems: "center",
+                backgroundColor: "rgba(0,0,0,0.4)",
+                borderRadius: 24,
+                paddingLeft: 16,
+                paddingRight: 16,
+                paddingTop: 8,
+                paddingBottom: 8,
               },
               children: [
                 {
@@ -464,7 +547,7 @@ async function renderCarouselSlide(
                   props: {
                     style: {
                       fontSize: 22,
-                      color: isFirst || photoB64 ? "rgba(255,255,255,0.9)" : "#999999",
+                      color: "rgba(255,255,255,0.9)",
                     },
                     children: `${slideIndex + 1} / ${totalSlides}`,
                   },
@@ -478,7 +561,7 @@ async function renderCarouselSlide(
     {
       width: 1080,
       height: 1080,
-      fonts: [{ name: "Inter", data: font, weight: 400, style: "normal" }],
+      fonts: fonts.satorifonts,
     }
   );
 
@@ -488,7 +571,6 @@ async function renderCarouselSlide(
 // ── Public API ────────────────────────────────────────────────────────────────
 export async function renderContentImage(input: RenderInput): Promise<RenderResult> {
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
-  const font = await getFont();
   const photoB64 = await loadPhotoBase64(input.photoPath, input.photoUrl);
 
   const paths: string[] = [];
@@ -497,7 +579,6 @@ export async function renderContentImage(input: RenderInput): Promise<RenderResu
   if (input.format === "carousel" && input.copy.carousel_slides?.length) {
     const slides = input.copy.carousel_slides;
     for (let i = 0; i < slides.length; i++) {
-      // Per-slide photo: use photoPaths[i] if available, else fall back to shared photo
       const slidePhotoB64 = input.photoPaths?.[i]
         ? (await loadPhotoBase64(input.photoPaths[i])) ?? photoB64
         : photoB64;
@@ -507,7 +588,6 @@ export async function renderContentImage(input: RenderInput): Promise<RenderResu
         slides.length,
         input.brandName,
         input.brandColors,
-        font,
         slidePhotoB64,
         input.style
       );
@@ -518,7 +598,7 @@ export async function renderContentImage(input: RenderInput): Promise<RenderResu
       urls.push(`/api/uploads/${filename}`);
     }
   } else {
-    const png = await renderSinglePost(input, font);
+    const png = await renderSinglePost(input);
     const filename = `${uuid()}.png`;
     const filePath = path.join(OUTPUT_DIR, filename);
     await fs.writeFile(filePath, png);
